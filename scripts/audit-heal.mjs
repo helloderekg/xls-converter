@@ -11,8 +11,8 @@
 // What it will not do, on purpose:
 //   - cross a major version (npm audit's fixAvailable.isSemVerMajor)
 //   - take a release younger than MIN_AGE_HOURS, even if it is the only fix
-//   - add an override for a package installed at more than one major, because
-//     one override would drag every consumer onto one version
+//   - add a root override for a package installed at more than one major,
+//     vulnerable or not, because it would drag every consumer onto one version
 // Each of those is reported and left for a person.
 //
 // Usage:  node scripts/audit-heal.mjs [dir ...]      (default ".")
@@ -145,6 +145,18 @@ function installedVersions(lock, name) {
   return [...out];
 }
 
+// Every object that pins `name` for one parent, as in
+// { "test-exclude": { "minimatch": "^11.0.2" } }, at any depth. A root override
+// never reaches the copies such an entry governs.
+function scopedPins(overrides, name, trail = []) {
+  const out = [];
+  for (const [key, value] of Object.entries(overrides)) {
+    if (typeof value === "object" && value) out.push(...scopedPins(value, name, [...trail, key]));
+    else if (trail.length && key === name && semver.validRange(value)) out.push({ holder: overrides, spec: value, path: [...trail, key].join(" > ") });
+  }
+  return out;
+}
+
 function readJson(p) {
   return JSON.parse(readFileSync(p, "utf8"));
 }
@@ -207,6 +219,11 @@ function healDir(dir) {
     const lock = readJson(lockPath);
     let pkgDirty = false;
     const updateNames = [];
+    // Lockfile keys of the copies a moved nested pin governs. npm keeps such a
+    // copy when only the override changes (@tailwindcss/typography's
+    // postcss-selector-parser stayed at 7.1.1 under a ^7.1.6 pin, 2026-12-08),
+    // so the entry is dropped and npm has to resolve it again.
+    const staleCopies = new Set();
     // name -> exact target for every direct package this pass moves. Passed to
     // npm explicitly: with only a caret in package.json, npm resolves the newest
     // release under the cutoff (astro ^7.2.8 became 7.3.2 on 2026-09-14), whose
@@ -315,9 +332,37 @@ function healDir(dir) {
         continue;
       }
 
-      // Transitive. One installed major: an override is safe and deterministic.
-      // Several majors: only npm update, which stays inside each parent's range.
-      const majors = new Set(installed.map((x) => semver.major(x)));
+      // Transitive, pinned under a parent: the pin itself has to move. On
+      // 2026-12-07 a root override was added beside dmg-l-and-d's
+      // typescript-estree > minimatch ^11.0.2, changed nothing, and the gate
+      // stayed red. Copies outside the pin are picked up on the next pass.
+      const pins = scopedPins(overrides, name)
+        .map((p) => ({ ...p, cur: installed.filter((x) => semver.satisfies(x, p.spec)).sort(semver.compare)[0] }))
+        .filter((p) => p.cur);
+      if (pins.length) {
+        for (const p of pins) {
+          const { target, youngestFix } = pickTarget(name, p.cur, ranges);
+          if (!target) {
+            blocked.push({ name, installed: [p.cur], reason: youngestFix ? `${youngestFix} is the only patched release and is younger than ${MIN_AGE_HOURS}h` : "no patched release within this major", urls });
+            continue;
+          }
+          const spec = specFor(p.spec, target);
+          p.holder[name] = spec;
+          pkgDirty = true;
+          for (const [key, entry] of Object.entries(lock.packages)) {
+            if ((key === `node_modules/${name}` || key.endsWith(`/node_modules/${name}`)) && installed.includes(entry.version) && semver.satisfies(entry.version, p.spec)) staleCopies.add(key);
+          }
+          progressed = true;
+          changes.push({ name, from: p.cur, to: spec, how: `overrides ${p.path} ${p.spec} -> ${spec}`, urls });
+        }
+        continue;
+      }
+
+      // One installed major: an override is safe and deterministic. Several
+      // majors: only npm update, which stays inside each parent's range. Clean
+      // copies count too: ESLint's minimatch 3 is outside most advisories and a
+      // root override for 11 would still replace it.
+      const majors = new Set((typeof overrides[name] === "string" ? installed : installedVersions(lock, name)).map((x) => semver.major(x)));
       if (majors.size === 1) {
         const cur = installed.sort(semver.compare)[0];
         const { target, youngestFix } = pickTarget(name, cur, ranges);
@@ -380,6 +425,12 @@ function healDir(dir) {
     }
 
     if (pkgDirty) writeJson(pkgPath, pkg);
+    if (staleCopies.size) {
+      for (const key of Object.keys(lock.packages)) {
+        if ([...staleCopies].some((c) => key === c || key.startsWith(`${c}/`))) delete lock.packages[key];
+      }
+      writeJson(lockPath, lock);
+    }
     if (!progressed) break;
 
     // --before is the age floor for everything npm resolves here, including the
