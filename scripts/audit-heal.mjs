@@ -15,10 +15,16 @@
 //     vulnerable or not, because it would drag every consumer onto one version
 // Each of those is reported and left for a person.
 //
+// npm workspaces: a direct dependency declared in a workspace's package.json
+// (sneyk's frontend declares next, its backend handlebars) is moved in that
+// manifest, never through a root override that would drag every consumer
+// along. The workflow has to stage those manifests with the lockfile.
+//
 // Usage:  node scripts/audit-heal.mjs [dir ...]      (default ".")
 // Env:    AUDIT_GATE      gate command run in each dir   (default "npm run audit:high")
 //         MIN_AGE_HOURS   release-age floor              (default 48)
 //         HEAL_OUT_DIR    when set, writes report.md and commit.txt there
+//         HEAL_LEGACY_PEERS  0 forbids the --legacy-peer-deps fallback below
 
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -60,10 +66,13 @@ function pause(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-function npm(args, cwd, { allowFail = false } = {}) {
+// `via` runs the args under another npm release through npx instead of the
+// npm on PATH; see NEWER_NPM below.
+function npm(args, cwd, { allowFail = false, via = null } = {}) {
+  const [bin, argv] = via ? [win ? "npx.cmd" : "npx", ["-y", via, ...args]] : [win ? "npm.cmd" : "npm", args];
   let r;
   for (let attempt = 1; attempt <= 3; attempt++) {
-    r = spawnSync(win ? "npm.cmd" : "npm", args, {
+    r = spawnSync(bin, argv, {
       cwd,
       encoding: "utf8",
       shell: win,
@@ -161,13 +170,43 @@ function readJson(p) {
   return JSON.parse(readFileSync(p, "utf8"));
 }
 function writeJson(p, obj) {
-  writeFileSync(p, JSON.stringify(obj, null, 2) + "\n");
+  // Keep the file's own indentation, as npm does, so a rewrite diffs only values.
+  const indent = (existsSync(p) && readFileSync(p, "utf8").match(/^[ \t]+(?=")/m)?.[0]) || "  ";
+  writeFileSync(p, JSON.stringify(obj, null, indent) + "\n");
 }
 
 function specFor(oldSpec, target) {
   // Keep the author's pinning style: an exact pin stays exact, a caret stays a caret.
   if (/^[~^]/.test(oldSpec)) return oldSpec[0] + target;
   return target;
+}
+
+const DEP_TABLES = ["dependencies", "devDependencies"];
+
+// npm records each workspace folder as a top-level `packages` key outside any
+// node_modules ("frontend", "packages/api"). Keys starting with ".." are file:
+// links that live outside the repo and are not this script's to edit.
+function workspacesOf(cwd, lock) {
+  return Object.keys(lock.packages || {})
+    .filter((k) => k && !/(^|\/)node_modules\//.test(k) && !k.startsWith(".."))
+    .filter((dir) => existsSync(join(cwd, dir, "package.json")))
+    .map((dir) => ({ dir, path: join(cwd, dir, "package.json"), pkg: readJson(join(cwd, dir, "package.json")), dirty: false }));
+}
+
+// The lockfile key a package declared in `dir` resolves to: the nearest
+// node_modules walking up from that folder, as node's own lookup does.
+function resolvedPath(lock, dir, name) {
+  const parts = dir ? dir.split("/") : [];
+  for (let i = parts.length; i >= 0; i--) {
+    const prefix = parts.slice(0, i).join("/");
+    const key = `${prefix ? `${prefix}/` : ""}node_modules/${name}`;
+    if (lock.packages?.[key]) return key;
+  }
+  return null;
+}
+
+function declaredTable(manifest, name) {
+  return DEP_TABLES.find((t) => manifest[t]?.[name] !== undefined) || null;
 }
 
 // npm 10.9's resolver dies inside its peer-set walk on vitest 4.1's optional
@@ -177,6 +216,28 @@ function specFor(oldSpec, target) {
 // crash, never for an ERESOLVE conflict, and the lockfile it produces is then
 // checked with `npm ls` and against every target before anything is committed.
 const RESOLVER_CRASH = /reading 'edgesOut'|TypeError: Cannot read properties of null/;
+// npm 11 walks the same peer set without the crash. Tried first, before
+// --legacy-peer-deps: on sneyk (2026-10-26, vitest 4.1.12 under vite 8's
+// optional @vitejs/devtools peers) it resolved the tree npm 10.9.3 and 10.9.9
+// both died on, and npm 10's `npm ci` installed the lockfile it wrote. Every
+// resolve here is --package-lock-only, so npm 11 only writes the lockfile; the
+// repo's own npm installs from it below. Pinned, and older than any hold.
+const NEWER_NPM = "npm@11.21.1";
+// A repo whose own rules forbid --legacy-peer-deps (sneyk's CLAUDE.md) sets
+// HEAL_LEGACY_PEERS=0; if npm 11 also fails, the crash is reported for a person.
+const LEGACY_PEERS = process.env.HEAL_LEGACY_PEERS !== "0";
+
+// npm ls's complaints about a lockfile, tree-drawing stripped so the same
+// edge reads the same wherever it sits in the tree. Unmet OPTIONAL peers are
+// reported but do not fail npm ls, so they are not counted.
+function lsProblems(cwd) {
+  const ls = npm(["ls", "--package-lock-only", "--all"], cwd, { allowFail: true });
+  if (ls.status === 0) return [];
+  return (ls.stdout + ls.stderr)
+    .split("\n")
+    .filter((l) => /invalid|missing|ERESOLVE|ELSPROBLEMS/.test(l) && !/OPTIONAL/.test(l))
+    .map((l) => l.replace(/^[\s|`+\\-]+/, "").trim());
+}
 
 function healDir(dir) {
   const cwd = resolve(dir);
@@ -184,13 +245,32 @@ function healDir(dir) {
   const blocked = [];
   const notes = [];
   const seen = new Set();
+  // What npm ls already disliked before this run. The check after the
+  // bumps blocks only on problems the heal introduced: sneyk's tree carries
+  // tsconfck's optional `typescript ^5` peer against TypeScript 6, which npm ci
+  // installs fine, and that alone must not stop every future heal there.
+  const lsBefore = new Set(lsProblems(cwd));
   let usedLegacyPeers = false;
+  let usedNewerNpm = false;
+  // Set when npm could not apply a pass's bumps: the manifests then name
+  // targets the lockfile does not carry, and nothing from this run can be used.
+  let npmFailed = false;
 
   function resolveWithNpm(args) {
     try {
       npm(args, cwd);
     } catch (err) {
       if (!RESOLVER_CRASH.test(String(err.message))) throw err;
+      if (npm(args, cwd, { allowFail: true, via: NEWER_NPM }).status === 0) {
+        if (!usedNewerNpm) notes.push(`npm's resolver crashed (arborist edgesOut); resolved with ${NEWER_NPM}, verified with npm ls`);
+        usedNewerNpm = true;
+        return;
+      }
+      if (!LEGACY_PEERS) {
+        throw Object.assign(new Error(err.message), {
+          hint: `npm's resolver crashed (arborist edgesOut), ${NEWER_NPM} could not resolve the tree either, and HEAL_LEGACY_PEERS=0 forbids the --legacy-peer-deps fallback in this repo; resolve it by hand.`,
+        });
+      }
       npm([...args, "--legacy-peer-deps"], cwd);
       // --legacy-peer-deps also drops the peers npm had auto-installed
       // (@testing-library/dom under @testing-library/react in dmg-l-and-d on
@@ -219,11 +299,8 @@ function healDir(dir) {
     const lock = readJson(lockPath);
     let pkgDirty = false;
     const updateNames = [];
-    // Lockfile keys of the copies a moved nested pin governs. npm keeps such a
-    // copy when only the override changes (@tailwindcss/typography's
-    // postcss-selector-parser stayed at 7.1.1 under a ^7.1.6 pin, 2026-12-08),
-    // so the entry is dropped and npm has to resolve it again.
-    const staleCopies = new Set();
+    // Lockfile key -> vulnerable version, for the copies a moved nested pin governs.
+    const pinnedCopies = new Map();
     // name -> exact target for every direct package this pass moves. Passed to
     // npm explicitly: with only a caret in package.json, npm resolves the newest
     // release under the cutoff (astro ^7.2.8 became 7.3.2 on 2026-09-14), whose
@@ -238,7 +315,55 @@ function healDir(dir) {
     const styledSpecs = new Map();
     // name -> the override to leave in package.json after the install.
     const restoreOverrides = new Map();
+    // Workspace direct dependencies. npm will not take `npm install x@t -w ws`
+    // (it reports "up to date" and rewrites the workspace's spec back down), so
+    // each moves by its exact target in the workspace manifest and a plain
+    // install; afterwards the author's prefix goes back, as at the root.
+    const workspaces = workspacesOf(cwd, lock);
+    // name -> { target, dirs } for every workspace dependency this pass moves.
+    const wsTargets = new Map();
+    // { ws, table, name, spec }: the spec to leave in each workspace manifest.
+    const wsSpecs = [];
     let progressed = false;
+
+    // Exact target in the manifest for the install; one target per name per pass.
+    function moveInWorkspace(ws, name, from, target, why, urls) {
+      const entry = wsTargets.get(name) || { target, dirs: [] };
+      if (entry.target !== target) {
+        blocked.push({ name, installed: [from], reason: `${ws.dir} would need ${target} while another workspace is moving to ${entry.target}`, urls });
+        return;
+      }
+      const table = declaredTable(ws.pkg, name);
+      const oldSpec = ws.pkg[table][name];
+      const spec = specFor(oldSpec, target);
+      ws.pkg[table][name] = target;
+      ws.dirty = true;
+      wsSpecs.push({ ws, table, name, spec });
+      entry.dirs.push(ws.dir);
+      wsTargets.set(name, entry);
+      changes.push({ name, from, to: target, how: `${ws.dir}/package.json ${table} ${oldSpec} -> ${spec}${why ? `, ${why}` : ""}`, urls });
+    }
+
+    // Peers the target names that the same workspace declares move with it,
+    // for the reason given at the root below (astro and markdown-remark).
+    function movePeersInWorkspace(ws, name, target) {
+      for (const [peer, range] of Object.entries(peerDepsOf(name, target))) {
+        const table = declaredTable(ws.pkg, peer);
+        if (!table || wsTargets.get(peer)?.dirs.includes(ws.dir)) continue;
+        const curPeer = lock.packages[resolvedPath(lock, ws.dir, peer)]?.version;
+        if (!curPeer || semver.satisfies(curPeer, range)) continue;
+        const fits = registryInfo(peer)
+          .versions.filter((v) => semver.valid(v) && !semver.prerelease(v))
+          .filter((v) => semver.satisfies(v, range) && semver.satisfies(v, ws.pkg[table][peer]))
+          .sort(semver.compare);
+        const aged = fits.find((v) => oldEnough(peer, v));
+        if (!aged) {
+          blocked.push({ name: peer, installed: [curPeer], reason: `${name}@${target} wants ${peer}@${range}; no release satisfying that and ${ws.dir}'s ${ws.pkg[table][peer]} is at least ${MIN_AGE_HOURS}h old`, urls: [] });
+          continue;
+        }
+        moveInWorkspace(ws, peer, curPeer, aged, `peer of ${name}@${target} (${range})`, []);
+      }
+    }
 
     for (const [name, v] of vulns) {
       const advisories = (v.via || []).filter((x) => typeof x === "object" && x.url);
@@ -332,6 +457,37 @@ function healDir(dir) {
         continue;
       }
 
+      // Declared by workspaces only. Each workspace whose own resolved copy is
+      // vulnerable moves in its own manifest; one that resolves to a clean copy
+      // is left alone, and a vulnerable copy no workspace resolves to is a
+      // transitive one, handled below.
+      const hits = v.isDirect
+        ? workspaces
+            .filter((ws) => declaredTable(ws.pkg, name))
+            .map((ws) => ({ ws, cur: lock.packages[resolvedPath(lock, ws.dir, name)]?.version }))
+            .filter((h) => h.cur && ranges.some((r) => semver.satisfies(h.cur, r)))
+        : [];
+      if (hits.length) {
+        if (new Set(hits.map((h) => semver.major(h.cur))).size > 1) {
+          blocked.push({ name, installed, reason: `workspaces declare it at several majors (${hits.map((h) => `${h.ws.dir} ${h.cur}`).join(", ")})`, urls });
+          continue;
+        }
+        const cur = hits.map((h) => h.cur).sort(semver.compare)[0];
+        const { target, youngestFix } = pickTarget(name, cur, ranges);
+        if (!target) {
+          blocked.push({ name, installed, reason: youngestFix ? `${youngestFix} is the only patched release and is younger than ${MIN_AGE_HOURS}h` : "no patched release within this major", urls });
+          continue;
+        }
+        // A root override is left alone: npm 10.9 does not apply it to a
+        // workspace's own edge (sneyk, fflate overridden to 0.8.2 and reified:
+        // only the copy under @smithy/middleware-compression moved, backend kept
+        // 0.8.3). Other copies it governs are transitive and come up next pass.
+        for (const h of hits) moveInWorkspace(h.ws, name, h.cur, target, "", urls);
+        for (const h of hits) movePeersInWorkspace(h.ws, name, target);
+        progressed = true;
+        continue;
+      }
+
       // Transitive, pinned under a parent: the pin itself has to move. On
       // 2026-12-07 a root override was added beside dmg-l-and-d's
       // typescript-estree > minimatch ^11.0.2, changed nothing, and the gate
@@ -350,8 +506,9 @@ function healDir(dir) {
           p.holder[name] = spec;
           pkgDirty = true;
           for (const [key, entry] of Object.entries(lock.packages)) {
-            if ((key === `node_modules/${name}` || key.endsWith(`/node_modules/${name}`)) && installed.includes(entry.version) && semver.satisfies(entry.version, p.spec)) staleCopies.add(key);
+            if ((key === `node_modules/${name}` || key.endsWith(`/node_modules/${name}`)) && installed.includes(entry.version) && semver.satisfies(entry.version, p.spec)) pinnedCopies.set(key, entry.version);
           }
+          updateNames.push(name);
           progressed = true;
           changes.push({ name, from: p.cur, to: spec, how: `overrides ${p.path} ${p.spec} -> ${spec}`, urls });
         }
@@ -424,13 +581,29 @@ function healDir(dir) {
       }
     }
 
-    if (pkgDirty) writeJson(pkgPath, pkg);
-    if (staleCopies.size) {
-      for (const key of Object.keys(lock.packages)) {
-        if ([...staleCopies].some((c) => key === c || key.startsWith(`${c}/`))) delete lock.packages[key];
+    // The same peer family inside a workspace: vitest and @vitest/coverage-v8
+    // sit side by side in sneyk's frontend and backend.
+    if (wsTargets.size) {
+      for (const [name, v] of vulns) {
+        if (!v.isDirect || wsTargets.has(name) || !v.range) continue;
+        const through = (v.via || []).filter((x) => typeof x === "string" && wsTargets.has(x));
+        if (!through.length) continue;
+        for (const ws of workspaces) {
+          if (!declaredTable(ws.pkg, name) || !through.some((t) => wsTargets.get(t).dirs.includes(ws.dir))) continue;
+          const cur = lock.packages[resolvedPath(lock, ws.dir, name)]?.version;
+          if (!cur || !semver.satisfies(cur, v.range)) continue;
+          const { target, youngestFix } = pickTarget(name, cur, [v.range]);
+          if (!target) {
+            blocked.push({ name, installed: [cur], reason: youngestFix ? `${youngestFix} is the only release clear of the vulnerable range and is younger than ${MIN_AGE_HOURS}h` : "no release clear of the vulnerable range within this major", urls: [] });
+            continue;
+          }
+          moveInWorkspace(ws, name, cur, target, `moved with ${through.join(", ")}`, []);
+        }
       }
-      writeJson(lockPath, lock);
     }
+
+    if (pkgDirty) writeJson(pkgPath, pkg);
+    for (const ws of workspaces) if (ws.dirty) writeJson(ws.path, ws.pkg);
     if (!progressed) break;
 
     // --before is the age floor for everything npm resolves here, including the
@@ -442,7 +615,7 @@ function healDir(dir) {
         resolveWithNpm(["install", ...specs, "--package-lock-only", "--ignore-scripts", `--before=${cutoffISO}`]);
         // The lockfile now carries the exact target; put the author's prefix back.
         const after = readJson(pkgPath);
-        for (const table of ["dependencies", "devDependencies"]) {
+        for (const table of DEP_TABLES) {
           for (const [n, spec] of styledSpecs) {
             if (after[table]?.[n] !== undefined) after[table][n] = spec;
           }
@@ -451,32 +624,105 @@ function healDir(dir) {
           if (after.overrides?.[n] !== undefined) after.overrides[n] = ov;
         }
         writeJson(pkgPath, after);
-      } else if (pkgDirty) {
+      } else if (pkgDirty || wsTargets.size) {
         resolveWithNpm(["install", "--package-lock-only", "--ignore-scripts", `--before=${cutoffISO}`]);
       }
+
+      // Each (workspace, name) whose resolved copy is not the target.
+      const wsMisses = () => {
+        const l = readJson(lockPath);
+        return [...wsTargets].flatMap(([name, { target, dirs }]) =>
+          dirs
+            .map((dir) => ({ name, dir, target, at: resolvedPath(l, dir, name) }))
+            .map((m) => ({ ...m, got: l.packages?.[m.at]?.version }))
+            .filter((m) => m.got !== target),
+        );
+      };
+      if (wsTargets.size) {
+        // npm 10.9 places the target at the root but keeps the workspace's own
+        // older copy (frontend/node_modules/next), which still shadows it, and
+        // reports "up to date" (sneyk 5793fb38 had to work around exactly this).
+        // Dropping that copy and its subtree from the lockfile leaves the
+        // workspace's edge unresolved, so npm has to place the target, and
+        // nothing outside that subtree is re-resolved. A hoisted copy is shared
+        // with other consumers and is never dropped this way.
+        const shadowed = wsMisses().filter((m) => m.at?.startsWith(`${m.dir}/`));
+        if (shadowed.length) {
+          const l = readJson(lockPath);
+          for (const m of shadowed) {
+            for (const key of Object.keys(l.packages)) if (key === m.at || key.startsWith(`${m.at}/`)) delete l.packages[key];
+          }
+          writeJson(lockPath, l);
+          resolveWithNpm(["install", "--package-lock-only", "--ignore-scripts", `--before=${cutoffISO}`]);
+          notes.push(`npm kept the stale workspace copy ${shadowed.map((m) => `${m.at}@${m.got}`).join(", ")}; dropped it from the lockfile and re-resolved`);
+        }
+        // The lockfile now carries the exact targets; put each author's prefix back.
+        for (const { ws, table, name, spec } of wsSpecs) {
+          const m = readJson(ws.path);
+          m[table][name] = spec;
+          writeJson(ws.path, m);
+        }
+      }
       if (updateNames.length) resolveWithNpm(["update", ...new Set(updateNames), "--package-lock-only", "--ignore-scripts", `--before=${cutoffISO}`]);
+
+      // npm update moves a pinned copy in most trees, but keeps it where the
+      // parent asks for an exact version: @tailwindcss/typography wants
+      // postcss-selector-parser 6.0.10, and its copy stayed at 7.1.1 under a
+      // ^7.1.6 pin (2026-12-08). Only then is the entry dropped, because npm can
+      // also leave a dropped package out of the lockfile altogether (unzipper
+      // under exceljs in sneyk, same day); the npm ls check below refuses that.
+      const l = readJson(lockPath);
+      const stuck = [...pinnedCopies].filter(([key, was]) => l.packages[key]?.version === was).map(([key]) => key);
+      if (stuck.length) {
+        for (const key of Object.keys(l.packages)) if (stuck.some((c) => key === c || key.startsWith(`${c}/`))) delete l.packages[key];
+        writeJson(lockPath, l);
+        resolveWithNpm(["install", "--package-lock-only", "--ignore-scripts", `--before=${cutoffISO}`]);
+        notes.push(`npm kept the pinned copy ${stuck.join(", ")}; dropped it from the lockfile and re-resolved`);
+      }
+
+      // npm recorded the exact install-time specs in the lockfile's copy of each
+      // manifest; match them to the specs just restored, as the next
+      // `npm install` would, so that install is not a diff.
+      const lockMeta = readJson(lockPath);
+      const recorded = (key, table, name, spec) => {
+        if (lockMeta.packages?.[key]?.[table]?.[name] !== undefined) lockMeta.packages[key][table][name] = spec;
+      };
+      for (const [n, spec] of styledSpecs) for (const table of DEP_TABLES) recorded("", table, n, spec);
+      for (const { ws, table, name, spec } of wsSpecs) recorded(ws.dir, table, name, spec);
+      writeJson(lockPath, lockMeta);
+
       // Every direct target must be exactly where it was sent, whatever path got it there.
       const lockNow = readJson(lockPath);
       for (const [n, t] of directTargets) {
         const got = lockNow.packages?.[`node_modules/${n}`]?.version;
         if (got !== t) blocked.push({ name: n, installed: [got || "(missing)"], reason: `asked npm for ${n}@${t} but the lockfile carries ${got || "nothing"}`, urls: [] });
       }
+      for (const m of wsMisses()) {
+        blocked.push({ name: m.name, installed: [m.got || "(missing)"], reason: `asked npm for ${m.name}@${m.target} in ${m.dir} but the lockfile resolves it to ${m.at || "nothing"}${m.got ? `@${m.got}` : ""}`, urls: [] });
+      }
     } catch (err) {
       const tail = String(err.message).split("\n").filter((l) => /npm (error|ERR!)/.test(l) && !/complete log|full report/.test(l)).slice(0, 12).join("\n");
-      blocked.push({ name: "(npm)", installed: [], reason: `npm could not apply the bumps above:\n${tail || err.message.slice(0, 1500)}`, urls: [] });
+      // The filter keeps npm's own lines, so a hint of ours is added back in front.
+      blocked.push({ name: "(npm)", installed: [], reason: `npm could not apply the bumps above:\n${err.hint ? `${err.hint}\n` : ""}${tail || err.message.slice(0, 1500)}`, urls: [] });
+      npmFailed = true;
       break;
     }
   }
 
-  let treeOk = true;
-  if (usedLegacyPeers) {
+  // After a failed pass `npm ci` would only fail again on the half-edited
+  // manifests and add a second, misleading error to the report.
+  let treeOk = !npmFailed;
+  if (changes.length && treeOk) {
     // npm ls exits non-zero on a missing or out-of-range dependency, peers
-    // included; unmet OPTIONAL peers are reported but do not fail it.
-    const ls = npm(["ls", "--package-lock-only", "--all"], cwd, { allowFail: true });
-    if (ls.status !== 0) {
+    // included. Only what the heal added counts; see lsBefore. This runs after
+    // every heal: npm ci installs a lockfile that lacks a transitive package
+    // without complaint, and the gate then passes because the package is gone.
+    const added = lsProblems(cwd).filter((l) => !lsBefore.has(l));
+    if (added.length) {
       treeOk = false;
-      const problems = (ls.stdout + ls.stderr).split("\n").filter((l) => /invalid|missing|ERESOLVE|ELSPROBLEMS/.test(l) && !/OPTIONAL/.test(l)).slice(0, 12).join("\n");
-      blocked.push({ name: "(npm ls)", installed: [], reason: `after the --legacy-peer-deps fallback npm ls reports an inconsistent tree:\n${problems}`, urls: [] });
+      const problems = added.slice(0, 12).join("\n");
+      const how = usedLegacyPeers ? "the --legacy-peer-deps fallback" : usedNewerNpm ? `resolving with ${NEWER_NPM}` : "the bumps above";
+      blocked.push({ name: "(npm ls)", installed: [], reason: `after ${how} npm ls reports an inconsistent tree:\n${problems}`, urls: [] });
     }
   }
 
@@ -514,7 +760,8 @@ for (const r of results) {
     lines.push(`- ${c.name}: ${c.from} -> ${c.to} (${c.how}) ${c.urls.join(" ")}`);
     commitLines.push(`${r.dir === "." ? "" : r.dir + ": "}${c.name} ${c.from} -> ${c.to}`);
   }
-  for (const b of r.blocked) lines.push(`- LEFT FOR A PERSON ${b.name} (${b.installed.join(", ")}): ${b.reason} ${b.urls.join(" ")}`);
+  // Every pass re-reads the audit, so a finding left alone is blocked once per pass.
+  lines.push(...new Set(r.blocked.map((b) => `- LEFT FOR A PERSON ${b.name} (${b.installed.join(", ")}): ${b.reason} ${b.urls.join(" ")}`)));
   for (const n of r.notes) {
     lines.push(`- NOTE ${n}`);
     commitLines.push(`${r.dir === "." ? "" : r.dir + ": "}note: ${n}`);
